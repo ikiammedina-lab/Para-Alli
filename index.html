@@ -1,0 +1,839 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gato bajo la Luna Llena · Partículas WebGL</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#02050d;overflow:hidden;font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+.hint{
+  position:fixed;right:20px;top:18px;z-index:10;
+  color:rgba(215,228,255,.55);font-size:11px;
+  user-select:none;pointer-events:none;
+  text-align:right;letter-spacing:.02em;
+}
+@media (max-width:640px){
+  .hint{left:50%;right:auto;transform:translateX(-50%);text-align:center;width:92vw;font-size:10.5px;top:14px}
+}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div class="hint">Arrastra para rotar · R reiniciar · Espacio pausa</div>
+<canvas id="c"></canvas>
+<script>
+{
+const cv = document.getElementById('c');
+const gl = cv.getContext('webgl', { antialias: true, alpha: false });
+if (!gl) {
+  document.body.insertAdjacentHTML('beforeend', '<p style="color:#fff;padding:24px;font-family:sans-serif">Tu navegador no soporta WebGL.</p>');
+} else {
+
+let seed = 918273;
+const R = () => {
+  seed |= 0;
+  seed = seed + 0x6D2B79F5 | 0;
+  let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+  return ((t ^ t >>> 14) >>> 0) / 4294967296;
+};
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const sc = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const len = a => Math.hypot(a[0], a[1], a[2]);
+const nrm = a => { const l = len(a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const sphere = () => {
+  const z = R() * 2 - 1, a = R() * 6.283185, r = Math.sqrt(Math.max(0, 1 - z * z));
+  return [r * Math.cos(a), z, r * Math.sin(a)];
+};
+
+const S = [], L = [], G = [], S2 = [], L2 = [], G2 = [];
+let B = 0, UT = -9, KD = 0;
+
+const pt = (p, c, s, a = 1, f = p) => {
+  S.push(p[0], p[1], p[2], c[0], c[1], c[2], a, s, R(), B, KD);
+  S2.push(f[0], f[1], f[2], UT);
+};
+const gp = (p, c, s, a, f = p) => {
+  G.push(p[0], p[1], p[2], c[0], c[1], c[2], a, s, R(), B, KD);
+  G2.push(f[0], f[1], f[2], UT);
+};
+const ln = (p, q, c, a, fp = p, fq = q) => {
+  const ph = R();
+  L.push(
+    p[0], p[1], p[2], c[0], c[1], c[2], a, 1, ph, B, KD,
+    q[0], q[1], q[2], c[0], c[1], c[2], a, 1, ph, B, KD
+  );
+  L2.push(fp[0], fp[1], fp[2], UT, fq[0], fq[1], fq[2], UT);
+};
+const put = (p, c, s, a, b) => {
+  S.push(p[0], p[1], p[2], c[0], c[1], c[2], a, s, R(), b, KD);
+  S2.push(p[0], p[1], p[2], -9);
+};
+
+// Catmull-Rom spline helper
+const cr3 = (p0, p1, p2, p3, t) => {
+  const t2 = t * t, t3 = t2 * t;
+  return [0, 1, 2].map(k =>
+    0.5 * (2 * p1[k] + (-p0[k] + p2[k]) * t + (2 * p0[k] - 5 * p1[k] + 4 * p2[k] - p3[k]) * t2 + (-p0[k] + 3 * p1[k] - 3 * p2[k] + p3[k]) * t3)
+  );
+};
+function spline(P, step = 0.008) {
+  const out = [];
+  for (let i = 0; i < P.length - 1; i++) {
+    const p0 = P[Math.max(0, i - 1)], p1 = P[i], p2 = P[i + 1], p3 = P[Math.min(P.length - 1, i + 2)];
+    const m = Math.max(2, Math.ceil(len(sub(p2, p1)) / step));
+    for (let j = 0; j < m; j++) out.push(cr3(p0, p1, p2, p3, j / m));
+  }
+  out.push(P[P.length - 1]);
+  return out;
+}
+
+// Scene anchors matching the low-angle rooftop photo composition
+const MC = [0.22, 0.96, -1.75]; // Full moon high in upper center-right
+const RM = 0.295;               // Moon radius
+const CAT_BASE = [-0.06, -0.27, 0.12];
+const LDIR = nrm(sub(MC, CAT_BASE));
+
+// Palette
+const cMareDeep = [0.18, 0.20, 0.28];
+const cMare     = [0.30, 0.34, 0.42];
+const cHigh     = [0.82, 0.82, 0.80];
+const cRimMoon  = [0.98, 0.98, 0.96];
+const cMoonBlue = [0.68, 0.80, 1.00];
+const cSilDark  = [0.014, 0.018, 0.032];
+const cSilMid   = [0.035, 0.048, 0.082];
+const cEdgeRim  = [0.56, 0.72, 0.98];
+
+const spawnFrom = (p, spread = 0.52) => {
+  const o = sphere();
+  return [p[0] + o[0] * spread, p[1] + o[1] * spread + 0.15, p[2] + o[2] * spread];
+};
+
+// ============================================================
+// 1. REALISTIC FULL MOON (HIGH IN SKY) + CORONA & MOONBEAMS
+// ============================================================
+const MARIA = [
+  { d: nrm([-0.30,  0.42,  0.86]), r: 0.44, s: 0.94 }, // Imbrium
+  { d: nrm([ 0.24,  0.40,  0.88]), r: 0.34, s: 0.90 }, // Serenitatis
+  { d: nrm([ 0.42,  0.14,  0.90]), r: 0.32, s: 0.92 }, // Tranquillitatis
+  { d: nrm([ 0.66,  0.24,  0.71]), r: 0.20, s: 0.88 }, // Crisium
+  { d: nrm([ 0.52, -0.18,  0.83]), r: 0.26, s: 0.80 }, // Fecunditatis
+  { d: nrm([-0.68,  0.18,  0.71]), r: 0.44, s: 0.86 }, // Procellarum
+  { d: nrm([-0.24, -0.26,  0.93]), r: 0.30, s: 0.78 }, // Nubium
+  { d: nrm([-0.55, -0.34,  0.76]), r: 0.24, s: 0.72 }, // Humorum
+  { d: nrm([ 0.18,  0.22, -0.96]), r: 0.36, s: 0.65 },
+  { d: nrm([-0.40, -0.20, -0.89]), r: 0.34, s: 0.62 }
+];
+const CRATERS = [
+  { d: nrm([-0.15, -0.62, 0.77]), r: 0.088, depth: 0.95 }, // Tycho
+  { d: nrm([-0.32,  0.15, 0.94]), r: 0.082, depth: 0.90 }, // Copernicus
+  { d: nrm([-0.56,  0.14, 0.82]), r: 0.062, depth: 0.82 }  // Kepler
+];
+for (let i = 0; i < 42; i++) {
+  CRATERS.push({ d: sphere(), r: 0.035 + Math.pow(R(), 1.8) * 0.12, depth: 0.45 + R() * 0.55 });
+}
+
+function lunarAlbedo(n) {
+  const warp = 0.065 * Math.sin(n[0] * 6.3 + n[2] * 5.1) + 0.045 * Math.cos(n[1] * 8.4 - n[0] * 4.7);
+  let grain = 0.06 * Math.sin(n[0] * 14 + n[1] * 9 + n[2] * 11) + 0.04 * Math.cos(n[1] * 26 - n[2] * 18);
+  let mareAmt = 0;
+  for (let i = 0; i < MARIA.length; i++) {
+    const m = MARIA[i];
+    const dist = Math.acos(Math.max(-1, Math.min(1, dot(n, m.d)))) + warp * 0.65;
+    if (dist < m.r) {
+      const f = 1 - Math.max(0, dist) / m.r;
+      mareAmt = Math.max(mareAmt, m.s * f * f * (3 - 2 * f));
+    }
+  }
+  let alb = 0.84 + grain - mareAmt * 0.58;
+  for (let i = 0; i < CRATERS.length; i++) {
+    const c = CRATERS[i];
+    const dist = Math.acos(Math.max(-1, Math.min(1, dot(n, c.d))));
+    if (dist < c.r * 1.3) {
+      const u = dist / c.r;
+      if (u < 0.76) alb -= 0.16 * c.depth * (1 - u * u);
+      else alb += 0.22 * c.depth * Math.exp(-Math.pow((u - 0.96) * 5.4, 2));
+    }
+  }
+  const tycho = CRATERS[0].d;
+  const td = Math.acos(Math.max(-1, Math.min(1, dot(n, tycho))));
+  if (td < 0.72) {
+    const ang = Math.atan2(n[0] - tycho[0], n[1] - tycho[1]);
+    alb += Math.pow(0.5 + 0.5 * Math.sin(ang * 11 + 0.3), 7) * (1 - td / 0.72) * 0.24;
+  }
+  return { alb: Math.max(0.14, Math.min(1.0, alb)), mareAmt };
+}
+
+{
+  for (let i = 0; i < 16500; i++) {
+    const n = sphere();
+    const { alb, mareAmt } = lunarAlbedo(n);
+    const p = add(MC, sc(n, RM));
+    let col = mix(cMare, cHigh, Math.min(1, Math.max(0, (alb - 0.24) / 0.58)));
+    if (mareAmt > 0.55) col = mix(col, cMareDeep, (mareAmt - 0.55) * 1.1);
+    if (alb > 0.88) col = mix(col, cRimMoon, Math.min(1, (alb - 0.88) * 4.5));
+    // Soft spherical limb falloff so it reads like a luminous orb in a night photo
+    const limb = 0.72 + 0.28 * Math.pow(Math.max(0, n[2]), 0.45);
+    col = sc(col, limb);
+    UT = 0.55 + R() * 0.55;
+    B = 0.75 + R() * 0.85;
+    KD = 0;
+    pt(p, col, 1.85 + R() * 0.65, 0.96, spawnFrom(p, 0.45));
+  }
+
+  // Soft outer moonlight corona
+  UT = -9; B = 1.25;
+  gp(MC, cRimMoon, 260, 0.14);
+  gp(MC, cMoonBlue, 560, 0.11);
+  gp(MC, [0.32, 0.46, 0.82], 1150, 0.065);
+
+  // Subtle moonlight rays streaming down toward the cat & wall
+  for (let r = 0; r < 6; r++) {
+    const tg = [-0.45 + r * 0.22 + (R() - 0.5) * 0.12, -0.35, 0.08];
+    for (let k = 0; k < 22; k++) {
+      const f = k / 22;
+      KD = 3;
+      B = 1.45 + f * 0.35;
+      gp(add(MC, sc(sub(tg, MC), f)), [0.46, 0.60, 0.92], 130 + f * 190, 0.032 * (1 - f));
+      KD = 0;
+    }
+  }
+
+  // Gentle lunar reveal burst at t = 1.6s
+  for (let j = 0; j < 1800; j++) {
+    const o = sphere();
+    KD = 40;
+    B = -9;
+    pt(add(MC, sc(o, 0.002)), R() < 0.55 ? cMoonBlue : cRimMoon, 1.4 + R() * 1.5, 0.9, MC);
+    KD = 0;
+  }
+  KD = 43; B = -9;
+  gp(MC, cRimMoon, 650, 0.35, MC);
+  KD = 0;
+}
+
+// ============================================================
+// 2. ROOFTOP WALL, LEFT CONCRETE PILLAR + REBAR, RIGHT OVERHANG
+// ============================================================
+function wallTopY(x) {
+  return -0.28 + x * 0.31 + 0.022 * Math.sin(x * 7.2) + 0.012 * Math.cos(x * 16.5);
+}
+
+// Helper: solid dark silhouetted slab with subtle silver moonlit top edge
+function drawPillar(x0, x1, y0, y1, z0, z1, count, b0) {
+  for (let i = 0; i < count; i++) {
+    const x = x0 + R() * (x1 - x0);
+    const y = y0 + R() * (y1 - y0);
+    const z = z0 + R() * (z1 - z0);
+    const isEdge = (x < x0 + 0.022 || x > x1 - 0.022 || y > y1 - 0.025);
+    let col = isEdge ? mix(cSilMid, cEdgeRim, x > x1 - 0.025 ? 0.52 : 0.22) : cSilDark;
+    const p = [x, y, z];
+    UT = b0 + R() * 0.3;
+    B = b0 + ((y - y0) / (y1 - y0)) * 0.65 + R() * 0.2;
+    pt(p, col, 2.3 + R() * 0.9, isEdge ? 0.85 : 0.95, spawnFrom(p, 0.25));
+  }
+  // Faint moonlit vertical edge lines
+  const pR1 = [x1, y0, z1], pR2 = [x1, y1, z1];
+  UT = b0 + 0.3; B = b0 + 0.4;
+  ln(pR1, pR2, cEdgeRim, 0.28, pR1, pR2);
+  ln([x0, y0, z1], [x0, y1, z1], cSilMid, 0.35, [x0, y0, z1], [x0, y1, z1]);
+}
+
+// Main diagonal foreground wall the cat sits on
+{
+  const N = 18000;
+  for (let i = 0; i < N; i++) {
+    const x = -1.9 + R() * 3.8;
+    const yTop = wallTopY(x);
+    const y = -1.65 + Math.pow(R(), 0.72) * (yTop + 1.65);
+    const z = 0.04 + (R() - 0.5) * 0.28;
+    const dTop = yTop - y;
+    const isRim = dTop < 0.032;
+    const isMid = dTop < 0.14;
+    // Stronger silver moonlight along the edge closest to the moon
+    const moonProx = Math.exp(-Math.pow((x - 0.05) * 0.95, 2));
+    let col = cSilDark;
+    if (isRim) {
+      col = mix(cSilMid, cEdgeRim, 0.32 + 0.45 * moonProx);
+    } else if (isMid) {
+      col = mix(cSilDark, cSilMid, (1 - dTop / 0.14) * 0.65);
+    }
+    const p = [x, y, z];
+    UT = 0.1 + R() * 0.45;
+    B = 0.15 + ((x + 1.9) / 3.8) * 0.65 + R() * 0.22;
+    pt(p, col, isRim ? 1.85 + R() * 0.6 : 2.5 + R() * 1.1, isRim ? 0.92 : 0.96, spawnFrom(p, 0.25));
+  }
+
+  // Crisp glowing top edge contour line along the wall
+  let prev = null;
+  for (let k = 0; k <= 80; k++) {
+    const x = -1.9 + (k / 80) * 3.8;
+    const q = [x, wallTopY(x), 0.15];
+    if (prev) {
+      UT = 0.5; B = 0.55 + (k / 80) * 0.45;
+      ln(prev, q, mix(cSilMid, cEdgeRim, 0.55), 0.32, prev, q);
+    }
+    prev = q;
+  }
+}
+
+// Tall left concrete column/pillar rising past the sky + exposed rebar rods (like the photo)
+{
+  const x0 = -0.96, x1 = -0.62, y0 = -0.65, y1 = 1.18, z = -0.05;
+  drawPillar(x0, x1, y0, y1, z - 0.14, z + 0.14, 9200, 0.22);
+  // Subtle exposed rebar rods sticking out the top of the concrete column
+  const rebars = [-0.90, -0.80, -0.70, -0.64];
+  rebars.forEach((rx, idx) => {
+    const h = 0.22 + (idx % 2) * 0.12 + R() * 0.08;
+    const lean = (idx - 1.5) * 0.035;
+    const p1 = [rx, y1 - 0.02, z + 0.05];
+    const p2 = [rx + lean, y1 + h, z + 0.05];
+    UT = 0.55; B = 0.65 + idx * 0.08;
+    ln(p1, p2, mix(cSilMid, cEdgeRim, 0.45), 0.55, p1, p2);
+    for (let s = 0; s < 18; s++) {
+      pt(mix(p1, p2, s / 18), mix(cSilMid, cEdgeRim, 0.35), 1.6, 0.85, mix(p1, p2, s / 18));
+    }
+  });
+}
+
+// Left far-corner building silhouette + faint cool glow
+{
+  for (let i = 0; i < 3200; i++) {
+    const x = -2.2 + R() * 1.3;
+    const yTop = -0.18 - (x + 2.2) * 0.24;
+    const y = -0.95 + R() * (yTop + 0.95);
+    const z = -0.55 + (R() - 0.5) * 0.12;
+    const col = mix(cSilDark, [0.06, 0.09, 0.13], R() * 0.4);
+    UT = 0.3; B = 0.3 + R() * 0.45;
+    pt([x, y, z], col, 2.4 + R() * 0.9, 0.92);
+  }
+  UT = -9; B = 0.6;
+  gp([-1.95, -0.45, -0.6], [0.08, 0.22, 0.48], 420, 0.09);
+}
+
+// Right angled rooftop / metal frame overhang framing the moon
+{
+  // Vertical post on right side
+  drawPillar(0.68, 0.78, -0.15, 0.68, -0.18, -0.06, 2600, 0.38);
+  // Slanted roof overhang beams
+  const beamPts = [
+    [[0.66, 0.62, -0.12], [2.15, 1.38, -0.12]],
+    [[0.70, 0.52, -0.12], [2.15, 1.24, -0.12]],
+    [[0.72, 0.60, -0.12], [1.45, 0.18, -0.12]]
+  ];
+  beamPts.forEach(([p1, p2], bi) => {
+    UT = 0.45; B = 0.55 + bi * 0.1;
+    ln(p1, p2, mix(cSilMid, cEdgeRim, 0.38), 0.55, p1, p2);
+    for (let s = 0; s < 140; s++) {
+      const f = R();
+      const q = mix(p1, p2, f);
+      q[1] += (R() - 0.5) * 0.045;
+      q[2] += (R() - 0.5) * 0.08;
+      pt(q, mix(cSilDark, cEdgeRim, R() < 0.2 ? 0.35 : 0.05), 2.0 + R() * 0.6, 0.9);
+    }
+  });
+  // Dark roof canopy wedge on upper-right
+  for (let i = 0; i < 6500; i++) {
+    const f = R();
+    const x = 0.72 + f * 1.48;
+    const yLo = 0.56 + f * 0.70;
+    const yHi = yLo + 0.65;
+    const y = yLo + R() * (yHi - yLo);
+    const z = -0.18 + (R() - 0.5) * 0.1;
+    const p = [x, y, z];
+    const isBottomEdge = (y - yLo) < 0.035;
+    UT = 0.38; B = 0.45 + f * 0.45;
+    pt(p, isBottomEdge ? mix(cSilMid, cEdgeRim, 0.28) : cSilDark, 2.5 + R() * 0.9, 0.95);
+  }
+}
+
+// Diagonal power line stretching across the upper-left sky (iconic photo detail)
+{
+  const w1 = [-2.2, -0.05, -0.35];
+  const w2 = [-0.18, 1.32, -0.35];
+  UT = 0.65; B = 0.75;
+  ln(w1, w2, [0.16, 0.22, 0.34], 0.55, w1, w2);
+  for (let i = 0; i < 160; i++) {
+    const f = i / 160;
+    pt(mix(w1, w2, f), [0.12, 0.17, 0.28], 1.4, 0.7);
+  }
+  const w3 = [-2.2, 0.22, -0.45];
+  const w4 = [-0.88, 0.48, -0.45];
+  ln(w3, w4, [0.12, 0.16, 0.26], 0.42, w3, w4);
+}
+
+// ============================================================
+// 3. 3D CAT SILHOUETTE ON THE WALL LOOKING UP AT THE MOON
+// ============================================================
+{
+  const cx = CAT_BASE[0];
+  const cy = wallTopY(cx) - 0.015;
+  const cz = CAT_BASE[2];
+
+  // Helper: sample a soft ellipsoid part with silver moonlight rim shading
+  function catPart(center, rx, ry, rz, count, tiltZ = 0, b0 = 1.45, kFlag = 7) {
+    const ct = Math.cos(tiltZ), st = Math.sin(tiltZ);
+    for (let i = 0; i < count; i++) {
+      const n = sphere();
+      const lx = n[0] * rx, ly = n[1] * ry, lz = n[2] * rz;
+      const x = lx * ct - ly * st;
+      const y = lx * st + ly * ct;
+      const p = [cx + center[0] + x, cy + center[1] + y, cz + center[2] + lz];
+      const worldN = nrm([n[0] * ct - n[1] * st, n[0] * st + n[1] * ct, n[2]]);
+      // Crisp rim light along top/edges facing the moon so the cat pops as a gorgeous silhouette
+      const moonDot = Math.max(0, dot(worldN, LDIR));
+      const silhouetteRim = Math.pow(1 - Math.abs(worldN[2]), 2.6);
+      const rimAmt = Math.min(1, silhouetteRim * (0.35 + 0.95 * moonDot));
+      let col = mix(cSilDark, cEdgeRim, rimAmt * 0.85);
+      if (rimAmt > 0.72) col = mix(col, cRimMoon, (rimAmt - 0.72) * 1.8);
+      UT = b0 * 0.7 + R() * 0.35;
+      B = b0 + (center[1] + y) * 0.9 + R() * 0.25;
+      KD = kFlag;
+      pt(p, col, rimAmt > 0.5 ? 1.85 + R() * 0.5 : 2.15 + R() * 0.65, 0.96, spawnFrom(p, 0.38));
+    }
+    KD = 0;
+  }
+
+  // Seated haunches / lower body
+  catPart([-0.035, 0.10, 0], 0.108, 0.115, 0.088, 2200, -0.18, 1.35);
+  // Mid torso leaning upward toward the moon
+  catPart([0.015, 0.19, 0], 0.086, 0.135, 0.075, 2200, -0.30, 1.48);
+  // Chest / shoulders
+  catPart([0.055, 0.275, 0], 0.068, 0.075, 0.068, 1300, -0.15, 1.60);
+  // Front paws tucked upright onto the wall ledge
+  catPart([0.082, 0.095, 0.025], 0.032, 0.11, 0.026, 600, -0.05, 1.38);
+  catPart([0.055, 0.085, -0.028], 0.030, 0.10, 0.025, 550, -0.04, 1.38);
+  // Neck reaching upward
+  catPart([0.075, 0.335, 0], 0.046, 0.055, 0.048, 700, -0.22, 1.72);
+  // Head tilted up looking directly at the full moon!
+  const headC = [0.095, 0.405, 0];
+  catPart(headC, 0.068, 0.060, 0.062, 1850, 0.32, 1.82);
+  // Subtle snout/chin profile tilted upward
+  catPart([0.145, 0.405, 0], 0.032, 0.024, 0.030, 400, 0.38, 1.90);
+
+  // Two distinct pointed ears (classic cat silhouette!)
+  const ears = [
+    { bL: [0.045, 0.445,  0.032], bR: [0.095, 0.455,  0.038], tip: [0.068, 0.548,  0.036] }, // Front/right ear
+    { bL: [0.032, 0.442, -0.026], bR: [0.078, 0.452, -0.032], tip: [0.035, 0.535, -0.034] }  // Back/left ear
+  ];
+  ears.forEach((e, ei) => {
+    for (let i = 0; i < 650; i++) {
+      let u = R(), v = R();
+      if (u + v > 1) { u = 1 - u; v = 1 - v; }
+      const w = 1 - u - v;
+      const lx = e.bL[0] * u + e.bR[0] * v + e.tip[0] * w;
+      const ly = e.bL[1] * u + e.bR[1] * v + e.tip[1] * w;
+      const lz = e.bL[2] * u + e.bR[2] * v + e.tip[2] * w + (R() - 0.5) * 0.018;
+      const isEdge = (u < 0.14 || v < 0.14 || w > 0.72);
+      const p = [cx + lx, cy + ly, cz + lz];
+      const col = isEdge ? mix(cEdgeRim, cRimMoon, w * 0.65) : cSilDark;
+      UT = 1.6 + ei * 0.08;
+      B = 1.95 + w * 0.25;
+      KD = 7;
+      pt(p, col, isEdge ? 1.8 : 1.95, 0.96, spawnFrom(p, 0.35));
+    }
+    // Crisp ear outline contour
+    const pL = [cx + e.bL[0], cy + e.bL[1], cz + e.bL[2]];
+    const pR = [cx + e.bR[0], cy + e.bR[1], cz + e.bR[2]];
+    const pT = [cx + e.tip[0], cy + e.tip[1], cz + e.tip[2]];
+    UT = 1.75; B = 2.0; KD = 7;
+    ln(pL, pT, cEdgeRim, 0.62, pL, pT);
+    ln(pR, pT, cRimMoon, 0.75, pR, pT);
+    KD = 0;
+  });
+
+  // Delicate moonlit whiskers catching the light
+  for (let w = 0; w < 3; w++) {
+    const p1 = [cx + 0.162, cy + 0.402 + (w - 1) * 0.012, cz + 0.025];
+    const p2 = [cx + 0.235, cy + 0.405 + (w - 1) * 0.028, cz + 0.032];
+    UT = 1.95; B = 2.2; KD = 7;
+    ln(p1, p2, cRimMoon, 0.42, p1, p2);
+    KD = 0;
+  }
+
+  // Graceful curving tail matching the exact fur texture, thickness and moonlight rim shading of the body
+  const tailCtrl = [
+    [cx - 0.10, cy + 0.068, cz],
+    [cx - 0.22, cy + 0.042, cz + 0.015],
+    [cx - 0.33, cy - 0.035, cz + 0.03],
+    [cx - 0.39, cy - 0.175, cz + 0.035],
+    [cx - 0.36, cy - 0.31, cz + 0.04]
+  ];
+  const tailPts = spline(tailCtrl, 0.007);
+  for (let i = 0; i < tailPts.length; i++) {
+    const f = i / tailPts.length;
+    const tp = tailPts[i];
+    // Plush tapered cat tail radius with a softly rounded tip
+    const tipRound = f > 0.9 ? Math.sqrt(Math.max(0.08, 1 - Math.pow((f - 0.9) / 0.1, 2))) : 1;
+    const r = (0.038 - f * 0.014) * tipRound;
+    for (let j = 0; j < 58; j++) {
+      const o = sphere();
+      const q = add(tp, sc(o, r));
+      // Identical silhouette + moonlight rim shading as catPart()
+      const moonDot = Math.max(0, dot(o, LDIR));
+      const silhouetteRim = Math.pow(1 - Math.abs(o[2]), 2.6);
+      const rimAmt = Math.min(1, silhouetteRim * (0.35 + 0.95 * moonDot));
+      let col = mix(cSilDark, cEdgeRim, rimAmt * 0.85);
+      if (rimAmt > 0.72) col = mix(col, cRimMoon, (rimAmt - 0.72) * 1.8);
+      UT = 1.4 + f * 0.35;
+      B = 1.6 + f * 0.52;
+      KD = 8 + f * 0.6; // Encodes distance along tail for gentle wave sway
+      pt(q, col, rimAmt > 0.5 ? 1.85 + R() * 0.5 : 2.15 + R() * 0.65, 0.96, spawnFrom(q, 0.32));
+    }
+  }
+  KD = 0;
+
+  // Soft moonlight rim glow halo right behind the cat's head & back
+  UT = -9; B = 2.0;
+  gp([cx + 0.08, cy + 0.38, cz - 0.08], cMoonBlue, 190, 0.09);
+  gp([cx, cy + 0.20, cz - 0.08], [0.35, 0.50, 0.85], 260, 0.055);
+}
+
+// ============================================================
+// 4. DENSE STARRY SKY, COLORED STARS & MILKY WAY
+// ============================================================
+const starColors = [
+  [0.72, 0.84, 1.00], // Blue-white
+  [0.92, 0.95, 1.00], // Cool white
+  [1.00, 0.98, 0.92], // Pure warm white
+  [1.00, 0.89, 0.70], // Soft gold
+  [0.86, 0.78, 1.00]  // Pale lavender
+];
+
+// Dense background stars across the night sky dome
+for (let i = 0; i < 2900; i++) {
+  const x = (R() * 2 - 1) * 4.8;
+  const y = -0.35 + R() * 3.4;
+  const z = -2.8 - R() * 1.6;
+  // Don't draw stars inside the moon disc
+  if (Math.hypot(x - MC[0] * 1.7, y - MC[1] * 1.7) < RM * 1.8) continue;
+  const c = starColors[Math.floor(R() * starColors.length)];
+  const bright = Math.pow(R(), 2.2);
+  B = R() * 0.7;
+  pt([x, y, z], sc(c, 0.75 + 0.55 * bright), 1.05 + bright * 2.0, 0.24 + bright * 0.72);
+}
+
+// Subtle diagonal Milky Way dusting arcing behind the cat & moon
+for (let i = 0; i < 950; i++) {
+  const tM = (R() * 2 - 1) * 4.6;
+  const spread = (R() + R() - 1) * 0.68;
+  const x = tM;
+  const y = 0.68 + tM * 0.22 + spread;
+  const z = -3.6 - R() * 0.9;
+  B = R() * 0.75;
+  pt([x, y, z], mix([0.55, 0.68, 0.98], [0.95, 0.92, 0.88], R()), 0.95 + R() * 1.25, 0.12 + R() * 0.24);
+}
+
+// Prominent twinkling hero stars with soft halos
+for (let i = 0; i < 90; i++) {
+  const x = (R() * 2 - 1) * 4.2;
+  const y = -0.05 + R() * 2.8;
+  const z = -2.6 - R() * 1.1;
+  if (Math.hypot(x - MC[0] * 1.5, y - MC[1] * 1.5) < RM * 2.0) continue;
+  const c = starColors[Math.floor(R() * starColors.length)];
+  B = 0.25 + R() * 0.6;
+  KD = 21;
+  pt([x, y, z], c, 2.5 + R() * 2.0, 0.82 + R() * 0.16);
+  if (i % 2 === 0) gp([x, y, z], c, 44 + R() * 34, 0.18 + R() * 0.12);
+  KD = 0;
+}
+
+// Ambient floating moonlight motes / night fireflies
+for (let i = 0; i < 110; i++) {
+  put([(R() - 0.5) * 4.4, -0.5 + R() * 2.2, -0.6 + R() * 1.2], mix(cMoonBlue, cRimMoon, R()), 1.5 + R() * 1.1, -3, 1.0 + R() * 2.2);
+}
+
+// ============================================================
+// WEBGL SHADERS
+// ============================================================
+const vs = `
+attribute vec3 aP;
+attribute vec4 aC;
+attribute vec2 aS;
+attribute float aB;
+attribute vec4 aQ;
+attribute float aK;
+uniform float uBig, uT, uYaw, uPitch, uAsp, uDpr, uF;
+varying vec4 vC;
+
+void main() {
+  float op = clamp((uT - aQ.w) / 1.25, 0., 1.);
+  op = op * op * (3. - 2. * op);
+  vec3 p = (aQ.w > -8.) ? mix(aQ.xyz, aP, op) : aP;
+  float al = aC.a;
+  float sz = aS.x;
+  vec3 base = aC.rgb;
+
+  if (aQ.w > -8.) {
+    base = mix(base * vec3(0.55, 0.72, 1.0), base, op);
+  }
+
+  // Gentle cat tail sway (aK in [8.0, 8.7])
+  if (aK >= 8.0 && aK < 9.0) {
+    float f = aK - 8.0;
+    p.x += sin(uT * 1.45 - f * 2.6) * 0.045 * f * f;
+    p.z += cos(uT * 1.1 - f * 1.9) * 0.02 * f;
+  }
+  // Subtle gentle cat breathing (aK ~ 7)
+  else if (aK > 6.5 && aK < 7.5) {
+    float h = max(0., p.y + 0.27);
+    p.y += sin(uT * 1.6) * 0.006 * h;
+  }
+  // Soft moonlight burst particles (aK ~ 40)
+  else if (aK > 39.9 && aK < 40.5) {
+    vec3 d = normalize(aP - aQ.xyz);
+    float tt = uT - 1.55;
+    float sp = 0.35 + 0.9 * pow(fract(aS.y * 7.31), 2.);
+    p = aQ.xyz + d * sp * (1. - exp(-tt * 1.6)) * 0.85;
+    al *= step(0., tt) * smoothstep(2.8, 0.3, tt);
+  }
+  // Central lunar flash halo (aK ~ 43)
+  else if (aK > 42.9 && aK < 43.5) {
+    float tt = uT - 1.55;
+    al *= exp(-tt * tt * 5.0) * step(-0.35, tt);
+  }
+  // Ambient drifting night fireflies / dust (al < -2.5)
+  else if (al < -2.5) {
+    p += vec3(sin(uT * 0.28 + aS.y * 20.) * 0.28, sin(uT * 0.42 + aS.y * 13.) * 0.12, cos(uT * 0.25 + aS.y * 17.) * 0.18);
+    al = 0.72;
+  }
+
+  float cy = cos(uYaw), sy = sin(uYaw);
+  p = vec3(cy * p.x + sy * p.z, p.y, -sy * p.x + cy * p.z);
+  float cp = cos(uPitch), sp = sin(uPitch);
+  p = vec3(p.x, cp * p.y - sp * p.z, sp * p.y + cp * p.z);
+
+  float w = 2.85 - p.z;
+  float zn = clamp((w - 0.8) / 8.5, 0., 1.) * 2. - 1.;
+  gl_Position = vec4(p.x * uF / uAsp, p.y * uF, zn * w, w);
+
+  float g = clamp((uT - aB) / 0.55, 0., 1.);
+  if (aK > 39.9 && aK < 43.5) g = 1.;
+  gl_PointSize = min(sz * uDpr * 3.4 / max(w, 0.4) * g * (1. + 0.38 * sin(g * 3.14159)) * uBig, 240.);
+
+  float tw = 0.90 + 0.10 * sin(uT * 1.4 + aS.y * 6.283);
+  if (aK > 20.5 && aK < 22.) tw = 0.22 + 0.78 * pow(abs(sin(uT * 1.45 + aS.y * 60.)), 3.);
+  if (aC.a < -2.5) tw = 0.35 + 0.65 * abs(sin(uT * 1.3 + aS.y * 40.));
+
+  float fog = clamp(1.22 - (w - 2.85) * 0.12, 0.48, 1.0);
+  vec3 col = base * fog + (1. - g) * vec3(0.35, 0.52, 0.92);
+  vC = vec4(col, al * tw * g / pow(uBig, 0.85));
+}
+`;
+
+const fs = `
+precision mediump float;
+varying vec4 vC;
+uniform float uPt;
+void main() {
+  float a = 1.;
+  if (uPt > 1.5) {
+    float d = length(gl_PointCoord - 0.5);
+    a = max(0., 1. - d * 2.);
+    a *= a;
+  } else if (uPt > 0.5) {
+    float d = length(gl_PointCoord - 0.5);
+    if (d > 0.5) discard;
+    a = 1. - smoothstep(0.14, 0.5, d);
+  }
+  if (vC.a < 0.003) discard;
+  gl_FragColor = vec4(vC.rgb, vC.a * a);
+}
+`;
+
+const compile = (type, src) => {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  return s;
+};
+const pg = gl.createProgram();
+gl.attachShader(pg, compile(gl.VERTEX_SHADER, vs));
+gl.attachShader(pg, compile(gl.FRAGMENT_SHADER, fs));
+gl.linkProgram(pg);
+
+const U = {};
+['uBig', 'uT', 'uYaw', 'uPitch', 'uAsp', 'uDpr', 'uF', 'uPt'].forEach(k => {
+  U[k] = gl.getUniformLocation(pg, k);
+});
+const A = {
+  P: gl.getAttribLocation(pg, 'aP'),
+  C: gl.getAttribLocation(pg, 'aC'),
+  S: gl.getAttribLocation(pg, 'aS'),
+  B: gl.getAttribLocation(pg, 'aB'),
+  Q: gl.getAttribLocation(pg, 'aQ'),
+  K: gl.getAttribLocation(pg, 'aK')
+};
+
+const mk = data => {
+  const b = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  return b;
+};
+
+const bind = (b, q) => {
+  gl.bindBuffer(gl.ARRAY_BUFFER, q);
+  gl.enableVertexAttribArray(A.Q);
+  gl.vertexAttribPointer(A.Q, 4, gl.FLOAT, false, 16, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  const stride = 44;
+  gl.enableVertexAttribArray(A.P);
+  gl.vertexAttribPointer(A.P, 3, gl.FLOAT, false, stride, 0);
+  gl.enableVertexAttribArray(A.C);
+  gl.vertexAttribPointer(A.C, 4, gl.FLOAT, false, stride, 12);
+  gl.enableVertexAttribArray(A.S);
+  gl.vertexAttribPointer(A.S, 2, gl.FLOAT, false, stride, 28);
+  gl.enableVertexAttribArray(A.B);
+  gl.vertexAttribPointer(A.B, 1, gl.FLOAT, false, stride, 36);
+  gl.enableVertexAttribArray(A.K);
+  gl.vertexAttribPointer(A.K, 1, gl.FLOAT, false, stride, 40);
+};
+
+const qS = mk(new Float32Array(S2)), qL = mk(new Float32Array(L2)), qG = mk(new Float32Array(G2));
+const bS = mk(new Float32Array(S)), nS = S.length / 11;
+const bL = mk(new Float32Array(L)), nL = L.length / 11;
+const bG = mk(new Float32Array(G)), nG = G.length / 11;
+
+// Deep starry midnight sky gradient matching the photo
+const pk = gl.createProgram();
+gl.attachShader(pk, compile(gl.VERTEX_SHADER, 'attribute vec2 aV;varying vec2 v;void main(){v=aV;gl_Position=vec4(aV,0.999,1.);}'));
+gl.attachShader(pk, compile(gl.FRAGMENT_SHADER, `
+precision mediump float;
+varying vec2 v;
+void main() {
+  float h = v.y + 0.55;
+  vec3 bot = vec3(0.008, 0.014, 0.032);
+  vec3 mid = vec3(0.018, 0.038, 0.088);
+  vec3 top = vec3(0.008, 0.018, 0.048);
+  vec3 c = mix(bot, mid, smoothstep(0., 0.72, h));
+  c = mix(c, top, smoothstep(0.72, 1.55, h));
+  // Subtle cool moonlight scatter around upper-center moon position
+  float d = length((v - vec2(0.11, 0.58)) * vec2(0.95, 1.2));
+  c += vec3(0.045, 0.072, 0.145) * exp(-d * 2.2);
+  gl_FragColor = vec4(c, 1.);
+}
+`));
+gl.linkProgram(pk);
+const kV = gl.getAttribLocation(pk, 'aV');
+const kB = mk(new Float32Array([-1, -1, 3, -1, -1, 3]));
+
+// Interaction state (pure drag + keyboard)
+let big = false, paused = false;
+let dx = 0, dy = 0, drag = false, lx = 0, ly = 0;
+let yaw = 0, pitch = 0.04;
+let t = 0, last = performance.now();
+const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+if (reduce) t = 8;
+
+cv.addEventListener('pointerdown', e => {
+  drag = true;
+  lx = e.clientX;
+  ly = e.clientY;
+  cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener('pointerup', () => { drag = false; });
+cv.addEventListener('pointercancel', () => { drag = false; });
+cv.addEventListener('pointermove', e => {
+  if (!drag) return;
+  dx += (e.clientX - lx) / innerWidth * 1.4;
+  dy += (e.clientY - ly) / innerHeight * 0.7;
+  dx = Math.max(-0.55, Math.min(0.55, dx));
+  dy = Math.max(-0.22, Math.min(0.28, dy));
+  lx = e.clientX;
+  ly = e.clientY;
+});
+
+addEventListener('keydown', e => {
+  if (e.code === 'Space') { paused = !paused; e.preventDefault(); }
+  if (e.code === 'KeyR') { t = 0; paused = false; dx = 0; dy = 0; }
+  if (e.code === 'KeyC') { big = !big; }
+});
+
+const resize = () => {
+  const d = Math.min(devicePixelRatio || 1, 2);
+  cv.width = innerWidth * d;
+  cv.height = innerHeight * d;
+  gl.viewport(0, 0, cv.width, cv.height);
+};
+addEventListener('resize', resize);
+resize();
+
+gl.enable(gl.DEPTH_TEST);
+gl.depthFunc(gl.LEQUAL);
+gl.enable(gl.BLEND);
+
+function render() {
+  const ow = Math.min(1, Math.max(0, (t - 2.6) / 2.2));
+  const cy_ = ow * (0.04 * Math.sin((t - 2.6) * 0.22));
+  const cp_ = 0.04 + ow * (0.015 * Math.sin(t * 0.16 + 0.7));
+  yaw += (cy_ + dx - yaw) * 0.05;
+  pitch += (cp_ + dy - pitch) * 0.05;
+
+  const ie = Math.min(1, t / 3.8);
+  const zoom = 1 + 0.08 * Math.pow(1 - ie, 3);
+  const asp = cv.width / cv.height;
+  const F = Math.min(2.35, asp * 2.85 / 2.25);
+
+  gl.clearColor(0, 0, 0, 1);
+  gl.depthMask(true);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+  gl.useProgram(pk);
+  gl.disable(gl.DEPTH_TEST);
+  gl.depthMask(false);
+  gl.disable(gl.BLEND);
+  gl.bindBuffer(gl.ARRAY_BUFFER, kB);
+  gl.enableVertexAttribArray(kV);
+  gl.vertexAttribPointer(kV, 2, gl.FLOAT, false, 8, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  gl.enable(gl.DEPTH_TEST);
+  gl.enable(gl.BLEND);
+  gl.useProgram(pg);
+  gl.uniform1f(U.uDpr, cv.height / 900);
+  gl.uniform1f(U.uT, t);
+  gl.uniform1f(U.uYaw, yaw);
+  gl.uniform1f(U.uPitch, pitch);
+  gl.uniform1f(U.uAsp, asp);
+  gl.uniform1f(U.uF, F * zoom);
+  gl.uniform1f(U.uBig, big ? 1.7 : 1.0);
+
+  gl.depthMask(true);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.uniform1f(U.uPt, 1);
+  bind(bS, qS);
+  gl.drawArrays(gl.POINTS, 0, nS);
+
+  gl.depthMask(false);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+  gl.uniform1f(U.uPt, 0);
+  bind(bL, qL);
+  gl.drawArrays(gl.LINES, 0, nL);
+
+  gl.uniform1f(U.uPt, 2);
+  bind(bG, qG);
+  gl.drawArrays(gl.POINTS, 0, nG);
+}
+
+let rafId = 0;
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (!paused && !reduce) t += dt;
+  render();
+  rafId = requestAnimationFrame(frame);
+}
+if (rafId) cancelAnimationFrame(rafId);
+rafId = requestAnimationFrame(frame);
+}
+}
+</script>
+</body>
+</html>
